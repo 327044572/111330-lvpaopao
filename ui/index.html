@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>绿泡泡下载器</title>
+  <link rel="stylesheet" href="../kit/ui/kit.css">
+  <style>
+    .toolbar { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
+    .toolbar .kit-field { min-width: 220px; }
+    .list-wrap { max-height: 380px; overflow: auto; border: 1px solid var(--border-color); border-radius: 10px; margin-top: 10px; }
+    .list-wrap table { margin: 0; }
+    .list-wrap th { position: sticky; top: 0; background: var(--bg-subtle); z-index: 1; }
+    .cell-name { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .cell-sub { font-size: 12px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .tag { display: inline-block; padding: 1px 8px; border-radius: 999px; background: #eef2ff; color: #4338ca; font-size: 12px; }
+    .tag.video { background: #ecfdf5; color: #047857; }
+    .tag.hls   { background: #eff6ff; color: #1d4ed8; }
+    .tag.audio { background: #fdf2f8; color: #be185d; }
+    .tag.image { background: #f8fafc; color: #475569; }
+    .warn { color: var(--warn); }
+    .sniff-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+    .stat { display: flex; flex-direction: column; gap: 4px; }
+    .stat .k { font-size: 12px; color: var(--text-muted); }
+    .stat .v { font-size: 13px; word-break: break-all; }
+    .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #cbd5e1; margin-right: 6px; }
+    .dot.on { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+    .url-cell { max-width: 430px; }
+    .url-cell .u { font-size: 12px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .tip-note { margin: 10px 0 0; }
+    .tip-note b { color: var(--warn); }
+    .mode-pill { display: inline-flex; align-items: center; gap: 8px; }
+    .autopilot-bar { margin-top: 10px; padding: 8px 12px; border-radius: 8px; background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46; font-size: 13px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .autopilot-bar[hidden] { display: none; }
+    .drama-strip { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    .drama-strip[hidden] { display: none; }
+    .drama-chip { display: inline-flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border-color); background: var(--bg-subtle); font-size: 12.5px; cursor: pointer; }
+    .drama-chip.active { border-color: #2563eb; background: #eff6ff; color: #1d4ed8; }
+    .drama-chip .d-miss { font-size: 11.5px; color: var(--warn); }
+    .cover-thumb { width: 34px; height: 46px; object-fit: cover; border-radius: 5px; border: 1px solid var(--border-color); background: var(--bg-subtle); flex-shrink: 0; }
+    .cover-thumb[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <header class="kit-header">
+    <div class="kit-brand">
+      <h1 data-kit-text="title">绿泡泡下载器</h1>
+      <span class="kit-muted" data-kit-text="version"></span>
+    </div>
+    <div class="kit-header-actions">
+      <button class="kit-btn sm ghost" id="openExportDir">打开导出目录</button>
+    </div>
+  </header>
+
+  <main class="kit-main">
+    <section class="kit-view active" id="viewSniff">
+      <section class="kit-card">
+        <div class="kit-card-header">
+          <span class="mode-pill">
+            <span>抓取方式</span>
+            <select class="kit-select" id="sniffModeSelect" style="width:270px;height:30px;font-size:12.5px">
+              <option value="cache">免代理读微信缓存（推荐 · 零证书不抢代理）</option>
+              <option value="proxy">本地代理抓包（备用 · 支持手机连局域网）</option>
+            </select>
+          </span>
+          <span class="kit-muted" id="sniffStatusText">未开始</span>
+        </div>
+        <div class="kit-card-body">
+          <div class="sniff-grid">
+            <div class="stat">
+              <span class="k" id="statMainLabel">缓存监听</span>
+              <span class="v"><span class="dot" id="dotProxy"></span><span id="proxyText">未启动</span></span>
+            </div>
+            <div class="stat">
+              <span class="k" id="statSecondLabel">微信缓存目录</span>
+              <span class="v"><span class="dot" id="dotCert"></span><span id="certText">检测中…</span></span>
+            </div>
+            <div class="stat">
+              <span class="k" id="statThirdLabel">缓存内有效视频</span>
+              <span class="v" id="portText">—</span>
+            </div>
+            <div class="stat">
+              <span class="k">已捕获</span>
+              <span class="v" id="captureText">0 条</span>
+            </div>
+          </div>
+
+          <div class="toolbar" style="margin-top:14px">
+            <button class="kit-btn primary" id="sniffToggle">开始嗅探</button>
+            <button class="kit-btn" id="sniffScanCache" title="把微信磁盘缓存里最近 2 小时仍有效的视频直链和封面立刻读进列表">读取最近缓存</button>
+            <button class="kit-btn" id="autopilotToggle" title="微信打开第 1 集后点这里，插件后台静默自动翻集（不移动鼠标、不抢焦点）">一键自动翻集</button>
+            <button class="kit-btn" id="sniffRecover" title="播放器用本机缓存时不会再发网络请求；点这里把窗口上现在这一集补回列表">补抓当前集</button>
+            <button class="kit-btn sm ghost" id="sniffPickCache" title="自动未识别到微信缓存时可手动指定 Cache_Data 目录">选缓存目录</button>
+            <label class="kit-check" style="white-space:nowrap" id="lanModeWrap">
+              <input type="checkbox" id="lanMode"> 允许手机连（局域网）
+            </label>
+            <label class="kit-check" style="white-space:nowrap" title="剧集封面按「剧」只记一条，不会每集刷一条；封面也能用下面的「下载封面」单独存">
+              <input type="checkbox" id="captureImages"> 也记图片
+            </label>
+          </div>
+
+          <div class="autopilot-bar" id="autopilotBanner" hidden>
+            <span id="autopilotText">自动翻集运行中…</span>
+            <button class="kit-btn sm danger" id="autopilotStopBtn">停止翻集</button>
+          </div>
+
+          <div class="toolbar" style="margin-top:10px;align-items:center">
+            <img class="cover-thumb" id="coverThumb" alt="当前剧封面预览" hidden>
+            <span class="kit-muted kit-grow" id="coverInfo">当前剧封面：还没抓到。在微信里打开这部剧的播放页，封面会自动记下来。</span>
+            <button class="kit-btn sm ghost" id="coverCycle" hidden title="如果微信推荐流刷到了别的剧封面，点这里切换候选封面并锁定">换一张</button>
+            <button class="kit-btn sm" id="coverDownload" disabled>下载封面</button>
+          </div>
+
+          <div class="toolbar" style="margin-top:14px">
+            <label class="kit-field kit-grow">
+              绑定小程序
+              <input class="kit-input" id="bindInput" placeholder="粘贴微信里的「#小程序://绿泡泡短剧/74tyEoh5HQfz3ct」或 AppID（wx 开头）">
+            </label>
+            <button class="kit-btn" id="bindBtn">绑定</button>
+            <button class="kit-btn ghost" id="unbindBtn">解除绑定</button>
+            <label class="kit-check" style="white-space:nowrap">
+              <input type="checkbox" id="bindOnly"> 只看这个
+            </label>
+          </div>
+          <p class="kit-muted" id="bindInfo" style="margin:8px 0 0">没绑定小程序：列表显示这台电脑上所有小程序和网页的请求。</p>
+
+          <div class="kit-banner info" style="margin-top:14px">
+            <div class="kit-grow" id="sniffTip">
+              推荐「免代理读微信缓存」：无需装根证书、不改系统代理、不和梯子/加速器冲突。点「开始嗅探」后在微信播放短剧，
+              几百毫秒内自动读出带完整签名的 MP4 直链并 6 线程加速下载；刚看过的剧点「读取最近缓存」也能直接导出来。
+            </div>
+          </div>
+          <p class="kit-muted tip-note" id="sniffNote">
+            <b>后台静默翻集（不碰鼠标）：</b>微信打开短剧第 1 集放在桌面上（不要最小化），点上方「一键自动翻集」，插件直接向微信渲染子窗投递后台滚轮/滑动消息自动切下一集，全程不移动你的鼠标、不抢当前窗口焦点，你可以照常干别的事。
+          </p>
+          <p class="kit-muted tip-note">
+            <b>自动下载：</b>在下面搜索框里填剧名、勾上「自动下载」，之后抓到的视频只要剧名含这几个字就自动 6 线程下载到导出目录，不用再回来勾选。
+          </p>
+        </div>
+      </section>
+
+      <section class="kit-card" style="margin-top:16px">
+        <div class="kit-card-header">
+          <span>抓到的地址</span>
+          <span class="kit-muted" id="sniffListCount"></span>
+        </div>
+        <div class="kit-card-body">
+          <div class="toolbar">
+            <select class="kit-select" id="sniffKind" style="width:140px">
+              <option value="all">全部类型</option>
+              <option value="video">视频</option>
+              <option value="hls">HLS 播放列表</option>
+              <option value="audio">音频</option>
+              <option value="image">图片</option>
+            </select>
+            <input class="kit-input kit-grow" id="sniffQ" placeholder="搜索剧名、地址或域名">
+            <label class="kit-check" style="white-space:nowrap" title="在左边的搜索框里填剧名，勾上后抓到这部剧的视频就自动下载">
+              <input type="checkbox" id="autoDownload"> 自动下载
+            </label>
+            <input class="kit-input" id="prefixInput" placeholder="剧名（填了就只显示这部剧，也用来命名）" style="max-width:300px">
+            <button class="kit-btn sm" id="sniffSelectAll">全选</button>
+            <button class="kit-btn sm ghost" id="sniffSelectNone">清空</button>
+            <button class="kit-btn sm ghost" id="sniffClearList">清空列表</button>
+            <button class="kit-btn sm ghost" id="sniffLog">查看日志</button>
+            <button class="kit-btn primary" id="sniffDownload">下载选中</button>
+          </div>
+
+          <p class="kit-muted" id="sniffAuto" hidden style="margin:8px 0 0"></p>
+          <div class="drama-strip" id="dramaSummary" hidden></div>
+
+          <div class="list-wrap">
+            <table class="kit-table">
+              <thead>
+                <tr>
+                  <th style="width:34px"></th>
+                  <th>地址</th>
+                  <th style="width:80px">类型</th>
+                  <th style="width:90px" class="num">大小</th>
+                  <th style="width:64px"></th>
+                </tr>
+              </thead>
+              <tbody id="sniffBody"></tbody>
+            </table>
+          </div>
+          <div class="kit-row" style="margin-top:8px">
+            <span class="kit-muted" id="sniffSelInfo">还没有勾选地址</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="kit-card" style="margin-top:16px">
+        <div class="kit-card-header"><span>任务</span></div>
+        <div class="kit-card-body"><div id="jobsSniff"></div></div>
+      </section>
+    </section>
+  </main>
+
+  <script src="../kit/ui/kit.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
