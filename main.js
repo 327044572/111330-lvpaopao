@@ -23,7 +23,7 @@ const { WindowTitles } = require('./lib/windowtitle');
 const { cleanDramaTitle, isNoiseDramaTitle, parseEpisodeLabel, decodeUnicodeEscapes } = require('./lib/titleparse');
 const { EpisodeIndex } = require('./lib/episodeindex');
 const { EpisodeMemo } = require('./lib/episodememo');
-const { WeChatCacheWatcher, formatClock, shortAssetTag, toCaptureRecord } = require('./lib/cachewatcher');
+const { WeChatCacheWatcher, parseUrlTimestamps, formatClock, shortAssetTag, toCaptureRecord } = require('./lib/cachewatcher');
 const { AutoPilot } = require('./lib/autopilot');
 
 const MAX_CAPTURES = 600;
@@ -391,9 +391,23 @@ module.exports = createApp({
         });
     }
 
+    function vodStreamPrefix(url) {
+      try {
+        const u = new URL(String(url || ''));
+        const seg = u.pathname.split('/').filter(Boolean)[0] || '';
+        return `${u.host.toLowerCase()}/${seg.toLowerCase()}`;
+      } catch {
+        return '';
+      }
+    }
+
     /**
      * 免代理缓存模式启动前若已有未过期的缓存直链，其直链会被写进启动基线而不触发新事件；
-     * 仅在确定归属（memo 精确命中本剧本集，不限 3 分钟窗口；或第 1 集启动前 60 秒内恰好只有 1 条未归属缓存视频）时补回。
+     * 仅在确定归属时补回：
+     * 1) memo 精确命中本剧本集（不限 3 分钟窗口）；
+     * 2) 第 1 集启动前 3 分钟内仅有 1 条未归属缓存视频；
+     * 3) 第 1 集启动前 3 分钟内恰好有 2 条同源且签发间隔 <= 20s 的未归属视频（微信播第1集时顺带预载第2集，#1984）：
+     *    早签发的归第1集，晚签发的挂为第1集期间预载，切到第2集自动对号，彻底消除「第1集抓不到 + 全剧错一位」。
      */
     function recoverFromBaseline(drama, ep) {
       if (sniff.mode !== 'cache' || !cacheWatcher || typeof cacheWatcher.recentBaselineVideos !== 'function') return null;
@@ -407,6 +421,7 @@ module.exports = createApp({
       if (!baseList.length) return null;
 
       let chosen = null;
+      let preloadNext = null;
       let reason = '';
       for (const e of baseList) {
         const hit = findMemoByMediaKey(e.mediaKey);
@@ -417,18 +432,29 @@ module.exports = createApp({
         }
       }
       if (!chosen && n === 1) {
-        const minTs = Math.max(0, (sniff.startedAt || now) - 60 * 1000);
+        const minTs = Math.max(0, (sniff.startedAt || now) - 180 * 1000);
         const candidates = baseList.filter((e) => {
           if (!e.issuedAtMs || e.issuedAtMs < minTs) return false;
           const hit = findMemoByMediaKey(e.mediaKey);
           if (hit && cleanDramaTitle(hit.drama) && cleanDramaTitle(hit.drama) !== d) return false;
           return true;
-        });
+        }).sort((a, b) => (a.issuedAtMs || 0) - (b.issuedAtMs || 0));
         if (candidates.length === 1) {
           chosen = candidates[0];
           reason = 'single-recent-baseline';
-        } else if (candidates.length > 1) {
-          logLine('cache', `第1集启动基线有 ${candidates.length} 条近 60 秒未归属缓存，暂不猜测；可拖动进度条或点「读取最近缓存」`);
+        } else if (candidates.length === 2) {
+          const gapMs = Math.abs((candidates[1].issuedAtMs || 0) - (candidates[0].issuedAtMs || 0));
+          const p0 = vodStreamPrefix(candidates[0].url);
+          const p1 = vodStreamPrefix(candidates[1].url);
+          if (p0 && p0 === p1 && gapMs <= 20 * 1000) {
+            chosen = candidates[0];
+            preloadNext = candidates[1];
+            reason = 'ep1-with-preload-baseline';
+          } else {
+            logLine('cache', `第1集启动基线有 ${candidates.length} 条近 3 分钟未归属缓存，暂不猜测；可拖动进度条或点「读取最近缓存」`);
+          }
+        } else if (candidates.length > 2) {
+          logLine('cache', `第1集启动基线有 ${candidates.length} 条近 3 分钟未归属缓存，暂不猜测；可拖动进度条或点「读取最近缓存」`);
         }
       }
       if (!chosen) return null;
@@ -442,6 +468,23 @@ module.exports = createApp({
       setTitle(item, label);
       episodes.claim(item.drama || d, n, item.id);
       logLine('title', `补回 ${label}（启动基线缓存 ${reason}）`);
+
+      if (preloadNext) {
+        pushCapture(toCaptureRecord(preloadNext, { historical: true }));
+        const nextId = sniff.byUrl.get(preloadNext.url) || (preloadNext.mediaKey ? sniff.byKey.get(preloadNext.mediaKey) : '');
+        const nextItem = nextId ? sniff.byId.get(nextId) : null;
+        if (nextItem && !nextItem.done) {
+          nextItem.fromCacheScan = false;
+          nextItem.title = '';
+          nextItem.ep = 0;
+          nextItem.drama = item.drama || d;
+          nextItem.titleState = 'pending';
+          episodes.notePreload(nextItem, item.drama || d, n, now);
+          app.emit('sniff:capture', nextItem);
+          logLine('title', `已将启动基线里紧随第1集的预载视频挂入待定队列（切到第2集自动对号）`);
+        }
+      }
+
       runAutoDownload();
       return { added: true, reason: 'recovered-baseline', label, id: item.id };
     }
@@ -472,7 +515,19 @@ module.exports = createApp({
       }
 
       // 优先检查启动基线里是否已有 memo 精确命中本剧本集、且尚未过期的最新缓存链
-      const snap = memo.get(drama, ep, Date.now()) || (rawDrama && rawDrama !== drama ? memo.get(rawDrama, ep, Date.now()) : null);
+      const now = Date.now();
+      const rawSnap = memo.get(drama, ep, now) || (rawDrama && rawDrama !== drama ? memo.get(rawDrama, ep, now) : null);
+      const snapTs = rawSnap ? parseUrlTimestamps(rawSnap.url) : null;
+      const snapAgeMs = rawSnap ? Math.max(0, now - (Number(rawSnap.at) || 0)) : 0;
+      const snapExpired = !!(snapTs && snapTs.expiresAtMs > 0 && snapTs.expiresAtMs <= now && snapAgeMs > 60 * 1000);
+      if (snapExpired && rawSnap) {
+        // 记下的签名已过期（下载必 403）：不拿失效链接占住本集槽位，先看基线有没有新签名（#439 / #1984）
+        memo.forget(rawSnap.drama || drama, ep, rawSnap.url);
+        const fromBase = recoverFromBaseline(drama, ep) || (rawDrama && rawDrama !== drama ? recoverFromBaseline(rawDrama, ep) : null);
+        if (fromBase) return fromBase;
+        logLine('title', `跳过已过期记忆 ${label}（旧签名已失效，避免 403 占号导致后续集错位；拖动进度条即可重新抓取）`);
+      }
+      const snap = snapExpired ? null : rawSnap;
       if (!snap) {
         const fromBase = recoverFromBaseline(drama, ep) || (rawDrama && rawDrama !== drama ? recoverFromBaseline(rawDrama, ep) : null);
         if (fromBase) return fromBase;
@@ -482,7 +537,7 @@ module.exports = createApp({
           const clk = (e.issuedAtMs || e.expiresAtMs) ? `@${formatClock(e.issuedAtMs || e.expiresAtMs)}` : '';
           return `${tag}${clk}`;
         });
-        return { added: false, reason: 'no-memo', label, baselineCandidates: unattributed.length, baselineTags };
+        return { added: false, reason: 'no-memo', label, expiredMemo: snapExpired, baselineCandidates: unattributed.length, baselineTags };
       }
 
       // 地址其实在这次会话里抓到过、只是还没对号：直接起名，不用多出一条
@@ -787,8 +842,23 @@ module.exports = createApp({
       };
     }
 
+    let emitStateInFlight = false;
+    let emitStateQueued = false;
     function emitState() {
-      state().then((s) => app.emit('sniff:state', s), () => {});
+      if (emitStateInFlight) {
+        emitStateQueued = true;
+        return;
+      }
+      emitStateInFlight = true;
+      state()
+        .then((s) => app.emit('sniff:state', s), () => {})
+        .finally(() => {
+          emitStateInFlight = false;
+          if (emitStateQueued) {
+            emitStateQueued = false;
+            emitState();
+          }
+        });
     }
 
     /** 同一个文件会带着不同的签名反复来请求，地址映射表别无限长 */
@@ -838,6 +908,7 @@ module.exports = createApp({
       return new Promise((resolve) => {
         let parsed;
         try { parsed = new URL(item.url); } catch { return resolve(); }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return resolve();
         const mod = parsed.protocol === 'https:' ? https : http;
         const req = mod.request(parsed, {
           method: 'HEAD',
@@ -2070,8 +2141,18 @@ module.exports = createApp({
               if (err && err.code === 'ABORTED') throw err;
               failed += 1;
               item.error = String((err && err.message) || err || '');
-              const detail = err && err.status ? `HTTP ${err.status}` : (err && err.code) || '';
+              const stCode = Number(err && err.status) || 0;
+              const detail = stCode ? `HTTP ${stCode}` : (err && err.code) || '';
               logLine('download', `失败 ${item.error}${detail ? `（${detail}）` : ''} ${item.url}`);
+              if (stCode === 403 || stCode === 404 || stCode === 410) {
+                item.cacheExpired = true;
+                item.autoDl = false;
+                if (item.fromMemo && item.drama && item.ep) {
+                  episodes.release(item.drama, item.ep, item.id);
+                  memo.forget(item.drama, item.ep, item.url);
+                  logLine('title', `已释放失效集号 ${item.drama} 第${item.ep}集（HTTP ${stCode}），拖动进度条可重新抓回本集`);
+                }
+              }
               app.emit('sniff:capture', item);
             }
             j.update({ percent: Math.min(99, Math.round(base * 100)) });

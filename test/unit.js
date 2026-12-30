@@ -1140,6 +1140,45 @@ function mkFixture() {
     assert.strictEqual(w.label(), '某剧 第4集');
   });
 
+  await ta('协议校验：hls/fetchfile/proxy 拒绝非 http(s) 与畸形 Upgrade URL', async () => {
+    const hlsMod = require('../lib/hls');
+    const ffMod = require('../lib/fetchfile');
+    const { SniffProxy: SP } = require('../lib/proxy');
+
+    await assert.rejects(() => hlsMod.requestStream('file:///C:/Windows/win.ini'), /仅支持 http\/https/);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lv-proto-'));
+    try {
+      await assert.rejects(
+        () => ffMod.downloadFile({ url: 'ftp://example.com/a.mp4', dir: tmpDir, filename: 'a.mp4' }),
+        /仅支持 http\/https/
+      );
+      const srv = http.createServer((req, res) => {
+        res.writeHead(302, { Location: 'file:///C:/Windows/win.ini' });
+        res.end();
+      });
+      const port = await listen(srv);
+      try {
+        await assert.rejects(() => hlsMod.requestStream(`http://127.0.0.1:${port}/r`), /仅支持 http\/https/);
+        await assert.rejects(
+          () => ffMod.downloadFile({ url: `http://127.0.0.1:${port}/r`, dir: tmpDir, filename: 'b.mp4' }),
+          /仅支持 http\/https/
+        );
+      } finally {
+        srv.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    const proxy = new SP({});
+    let ended = '';
+    proxy.tunnelUpgrade({ url: 'not-a-valid-url' }, { end: (s) => { ended = s; } }, null);
+    assert.ok(ended.includes('400 Bad Request'));
+    ended = '';
+    proxy.tunnelUpgrade({ url: 'file:///C:/Windows/win.ini' }, { end: (s) => { ended = s; } }, null);
+    assert.ok(ended.includes('400 Bad Request'));
+  });
+
   console.log(`\n结果: ${passed} 通过, ${failed} 失败`);
   process.exit(failed ? 1 : 0);
 })();
