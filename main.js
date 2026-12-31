@@ -23,7 +23,7 @@ const { WindowTitles } = require('./lib/windowtitle');
 const { cleanDramaTitle, isNoiseDramaTitle, parseEpisodeLabel, decodeUnicodeEscapes } = require('./lib/titleparse');
 const { EpisodeIndex } = require('./lib/episodeindex');
 const { EpisodeMemo } = require('./lib/episodememo');
-const { WeChatCacheWatcher, parseUrlTimestamps, formatClock, shortAssetTag, toCaptureRecord } = require('./lib/cachewatcher');
+const { WeChatCacheWatcher, parseUrlTimestamps, compareEntryAsc, formatClock, shortAssetTag, toCaptureRecord } = require('./lib/cachewatcher');
 const { AutoPilot } = require('./lib/autopilot');
 
 const MAX_CAPTURES = 600;
@@ -299,7 +299,7 @@ module.exports = createApp({
         });
         if (res.action === 'reassigned' || res.action === 'reclaimed') {
           if (res.demotedId) demoteToPending(res.demotedId);
-          if (res.fromEp) memo.forget(state.drama, res.fromEp, item.url);
+          if (res.fromEp) memo.forget(state.drama, res.fromEp, item.url, item.mediaKey);
           if (!item.done) {
             autoPending = autoPending.filter((x) => x.id !== item.id);
             item.autoDl = false;
@@ -439,7 +439,7 @@ module.exports = createApp({
           const hit = findMemoByMediaKey(e.mediaKey);
           if (hit && cleanDramaTitle(hit.drama) && cleanDramaTitle(hit.drama) !== d) return false;
           return true;
-        }).sort((a, b) => (a.issuedAtMs || 0) - (b.issuedAtMs || 0));
+        }).sort(compareEntryAsc);
         if (candidates.length === 1) {
           chosen = candidates[0];
           reason = 'single-recent-baseline';
@@ -523,7 +523,7 @@ module.exports = createApp({
       const snapExpired = !!(snapTs && snapTs.expiresAtMs > 0 && snapTs.expiresAtMs <= now && snapAgeMs > 60 * 1000);
       if (snapExpired && rawSnap) {
         // 记下的签名已过期（下载必 403）：不拿失效链接占住本集槽位，先看基线有没有新签名（#439 / #1984）
-        memo.forget(rawSnap.drama || drama, ep, rawSnap.url);
+        memo.forget(rawSnap.drama || drama, ep, rawSnap.url, rawSnap.mediaKey || media.mediaKey(rawSnap.url));
         const fromBase = recoverFromBaseline(drama, ep) || (rawDrama && rawDrama !== drama ? recoverFromBaseline(rawDrama, ep) : null);
         if (fromBase) return fromBase;
         logLine('title', `跳过已过期记忆 ${label}（旧签名已失效，避免 403 占号导致后续集错位；拖动进度条即可重新抓取）`);
@@ -1855,20 +1855,78 @@ module.exports = createApp({
       };
     });
 
-    app.handle('sniff.clear', () => {
+    function clearCaptureList({ keepCurrentWindowKey = true } = {}) {
       cancelAutoDownload();
       clearSettle();
+      if (recoverTimer) {
+        clearTimeout(recoverTimer);
+        recoverTimer = null;
+      }
+      lastMissLabel = '';
       sniff.captures = [];
       sniff.byId.clear();
       sniff.byUrl.clear();
       sniff.byKey.clear();
       sniff.byAssetKey.clear();
       episodes.clear();
-      windowChanges = windowTitles.current() ? 1 : 0;
-      lastWindowKey = '';
-      // 记住的每集地址不清：用户清列表常常只是想重新开始，看过的集不该就此抓不回来
+      const cur = windowTitles.current();
+      const curDrama = cur ? cleanDramaTitle(cur.drama) : '';
+      const curEp = cur ? (Number(cur.ep) || 0) : 0;
+      windowChanges = cur ? 1 : 0;
+      // 停留在同一集时保留当前窗口键，避免刚点「清空列表」2 秒后就被旧记忆立刻重新补回并自动重复下载（#472）
+      lastWindowKey = (keepCurrentWindowKey && curDrama && !isNoiseDramaTitle(curDrama))
+        ? `${curDrama}|${curEp}`
+        : '';
+    }
+
+    app.handle('sniff.clear', (payload) => {
+      const p = payload || {};
+      clearCaptureList({ keepCurrentWindowKey: true });
+      if (p.clearMemo === true) {
+        const targetDrama = cleanDramaTitle(p.drama || '');
+        if (!p.all && targetDrama) {
+          const r = memo.forgetDrama(targetDrama);
+          logLine('capture', `清空列表并忘记《${targetDrama}》记忆（清除 ${r.entriesRemoved} 集地址 / ${r.titlesRemoved} 条映射，剩余 ${memo.size()} 集）`);
+          return { captures: 0, memoCleared: true, drama: targetDrama, ...r, memoRemaining: memo.size() };
+        }
+        const r = memo.clearAll();
+        logLine('capture', `清空列表并清除全部集号记忆（清除 ${r.entriesRemoved} 集地址 / ${r.titlesRemoved} 条映射）`);
+        return { captures: 0, memoCleared: true, drama: '', ...r, memoRemaining: 0 };
+      }
+      // 记住的每集地址保留（如需重置错绑记忆请点「重置集号记忆」）；但不再立刻自动把当前集重新弹回列表
       logLine('capture', `清空列表（记住的 ${memo.size()} 集地址保留）`);
-      return { captures: 0 };
+      return { captures: 0, memoRemaining: memo.size() };
+    });
+
+    /** 忘记当前剧（或全部）的集号/地址记忆并清空列表，彻底解除错绑死循环（#472） */
+    app.handle('sniff.memo.clear', (payload) => {
+      const p = payload || {};
+      const cur = windowTitles.current();
+      const inferredDrama = cleanDramaTitle(p.drama || lockedPrefix() || (cur && cur.drama) || '');
+      const clearAll = p.all === true || !inferredDrama || isNoiseDramaTitle(inferredDrama);
+      clearCaptureList({ keepCurrentWindowKey: true });
+      if (clearAll) {
+        const r = memo.clearAll();
+        logLine('capture', `已重置全部集号记忆并清空列表（清除 ${r.entriesRemoved} 集地址 / ${r.titlesRemoved} 条映射）`);
+        return {
+          scope: 'all',
+          drama: '',
+          captures: 0,
+          entriesRemoved: r.entriesRemoved,
+          titlesRemoved: r.titlesRemoved,
+          memoRemaining: 0
+        };
+      }
+      const r = memo.forgetDrama(inferredDrama);
+      logLine('capture', `已重置《${inferredDrama}》集号记忆并清空列表（清除 ${r.entriesRemoved} 集地址 / ${r.titlesRemoved} 条映射，剩余 ${memo.size()} 集）`);
+      return {
+        scope: 'drama',
+        drama: inferredDrama,
+        captures: 0,
+        entriesRemoved: r.entriesRemoved,
+        titlesRemoved: r.titlesRemoved,
+        memoRemaining: memo.size()
+      };
     });
 
     /** 手动补抓：窗口现在停在哪一集，就用记住的地址把这一集补回列表 */
@@ -2262,7 +2320,7 @@ module.exports = createApp({
                 item.autoDl = false;
                 if (item.fromMemo && item.drama && item.ep) {
                   episodes.release(item.drama, item.ep, item.id);
-                  memo.forget(item.drama, item.ep, item.url);
+                  memo.forget(item.drama, item.ep, item.url, item.mediaKey || media.mediaKey(item.url));
                   logLine('title', `已释放失效集号 ${item.drama} 第${item.ep}集（HTTP ${stCode}），拖动进度条可重新抓回本集`);
                 }
               }

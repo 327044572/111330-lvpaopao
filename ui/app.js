@@ -749,6 +749,25 @@
     await refreshSniffList();
   }));
 
+  const forgetMemoBtn = document.getElementById('sniffForgetMemo');
+  if (forgetMemoBtn) {
+    forgetMemoBtn.addEventListener('click', (e) => busy(e.currentTarget, async () => {
+      try {
+        const r = await invoke('sniff.memo.clear', { drama: sn.prefix || sn.filter.drama || '' });
+        sn.selected.clear();
+        await refreshSniffList();
+        const count = Math.max(Number(r && r.entriesRemoved) || 0, Number(r && r.titlesRemoved) || 0);
+        if (r && r.scope === 'drama' && r.drama) {
+          toast(`已清空列表并重置《${r.drama}》集号记忆（清除 ${count} 条），请在微信重新拖动进度条或切集抓取`, 'ok', 4500);
+        } else {
+          toast(`已清空列表并重置全部集号记忆（清除 ${count} 条），请在微信重新拖动进度条或切集抓取`, 'ok', 4500);
+        }
+      } catch (err) {
+        handleError(err);
+      }
+    }));
+  }
+
   el.sniffLog.addEventListener('click', (e) => busy(e.currentTarget, async () => {
     try {
       const log = await invoke('sniff.log', { limit: 200 });
