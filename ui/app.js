@@ -291,6 +291,7 @@
       }, '复制');
     const subParts = [
       it.appName || (it.appid ? it.appid : ''),
+      it.qualityTag || '',
       it.host,
       it.hits > 1 ? `抓过 ${it.hits} 次` : ''
     ].filter(Boolean);

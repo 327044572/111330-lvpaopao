@@ -105,6 +105,7 @@ module.exports = createApp({
       byId: new Map(),
       byUrl: new Map(),    // 完整地址（带当次签名）→ 记录 id
       byKey: new Map(),    // 去掉时效签名后的文件地址 → 记录 id（同一个文件换签名还是同一条）
+      byAssetKey: new Map(), // 腾讯云点播片源 <host>/<fileId> → 记录 id（同集不同清晰度合并升级，防串号）
       broken: new Set(),   // 握手就失败的域名，之后直接透传
       titles: new Map(),   // 播放地址 → 剧名/集名（从接口 JSON 里认）
       coverByDrama: new Map(),  // 剧名 → 这部剧当前选定的封面图
@@ -904,38 +905,111 @@ module.exports = createApp({
       pumpSizeProbe();
     }
 
-    function probeOneSize(item) {
+    function headUrlSize(url, headers) {
       return new Promise((resolve) => {
         let parsed;
-        try { parsed = new URL(item.url); } catch { return resolve(); }
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return resolve();
+        try { parsed = new URL(url); } catch { return resolve({ ok: false, size: 0, expired: false }); }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return resolve({ ok: false, size: 0, expired: false });
         const mod = parsed.protocol === 'https:' ? https : http;
         const req = mod.request(parsed, {
           method: 'HEAD',
           timeout: 6000,
-          headers: sniffHeaders(item)
+          headers: headers || {}
         }, (res) => {
           res.resume();
           const st = res.statusCode || 0;
           if (st >= 200 && st < 300) {
-            const len = Number(res.headers['content-length']) || 0;
-            if (len > 0 && sniff.byId.has(item.id)) {
-              item.size = len;
-              item.cacheExpired = false;
-              app.emit('sniff:capture', item);
-            }
+            resolve({ ok: true, size: Number(res.headers['content-length']) || 0, expired: false });
           } else if (st === 403 || st === 404 || st === 410) {
-            if (sniff.byId.has(item.id)) {
-              item.cacheExpired = true;
-              app.emit('sniff:capture', item);
-            }
+            resolve({ ok: false, size: 0, expired: true });
+          } else {
+            resolve({ ok: false, size: 0, expired: false });
           }
-          resolve();
         });
-        req.on('timeout', () => { req.destroy(); resolve(); });
-        req.on('error', () => resolve());
+        req.on('timeout', () => { req.destroy(); resolve({ ok: false, size: 0, expired: false }); });
+        req.on('error', () => resolve({ ok: false, size: 0, expired: false }));
         req.end();
       });
+    }
+
+    function probeOneSize(item) {
+      return headUrlSize(item.url, sniffHeaders(item)).then((res) => {
+        if (!sniff.byId.has(item.id)) return;
+        if (res.ok && res.size > 0) {
+          item.size = res.size;
+          item.cacheExpired = false;
+          app.emit('sniff:capture', item);
+        } else if (res.expired) {
+          item.cacheExpired = true;
+          app.emit('sniff:capture', item);
+        }
+      });
+    }
+
+    function applyVodUpgrade(item, r, assetInfo, mediaKey, knownSize, now) {
+      const oldTag = item.qualityTag || (media.vodAssetInfo(item.url) || {}).qualityLabel || item.tail;
+      const nextView = media.viewOf(r.url, r.contentType, knownSize || r.contentLength);
+      const referer = (r.headers && r.headers.referer) || '';
+      const wasDone = !!item.done;
+      item.url = String(r.url);
+      item.mediaKey = mediaKey || item.mediaKey;
+      item.host = nextView.host || item.host;
+      item.hostname = nextView.hostname || item.hostname;
+      item.tail = nextView.tail || item.tail;
+      item.size = Number(knownSize) || nextView.size || 0;
+      item.qualityTag = assetInfo ? assetInfo.qualityLabel : item.qualityTag;
+      item.lastAt = now;
+      item.hits += 1;
+      item.cacheExpired = false;
+      if (r.issuedAtMs) item.issuedAtMs = Number(r.issuedAtMs) || item.issuedAtMs;
+      if (r.expiresAtMs) item.expiresAtMs = Number(r.expiresAtMs) || item.expiresAtMs;
+      if (referer) item.referer = referer;
+      item.headers = {
+        referer: referer || item.headers.referer,
+        'user-agent': (r.headers && r.headers['user-agent']) || item.headers['user-agent'],
+        cookie: (r.headers && r.headers.cookie) || item.headers.cookie,
+        origin: (r.headers && r.headers.origin) || item.headers.origin
+      };
+      if (wasDone) {
+        item.done = false;
+        item.autoDl = false;
+      }
+      sniff.byUrl.set(item.url, item.id);
+      if (mediaKey) sniff.byKey.set(mediaKey, item.id);
+      if (assetInfo && assetInfo.assetKey) sniff.byAssetKey.set(assetInfo.assetKey, item.id);
+      pruneUrlMaps();
+      logLine('quality', `同集画质升级 ${item.title || item.tail}：${oldTag} → ${item.qualityTag}${item.size ? ` (${item.size} 字节)` : ''}`);
+      if (item.title && item.titleState === 'matched') memo.remember(item, now);
+      if (r.fromCache && !item.size) enqueueSizeProbe(item);
+      app.emit('sniff:capture', item);
+    }
+
+    async function probeAndMaybeUpgrade(item, r, assetInfo, mediaKey) {
+      if (!item || !r || !r.url || !sniff.byId.has(item.id)) return;
+      const candHeaders = {
+        Referer: (r.headers && r.headers.referer) || (item.headers && item.headers.referer) || '',
+        'User-Agent': (r.headers && r.headers['user-agent']) || (item.headers && item.headers['user-agent']) || ''
+      };
+      const [curProbe, candProbe] = await Promise.all([
+        item.size > 0
+          ? Promise.resolve({ ok: !item.cacheExpired, size: item.size, expired: !!item.cacheExpired })
+          : headUrlSize(item.url, sniffHeaders(item)),
+        headUrlSize(r.url, candHeaders)
+      ]);
+      if (!sniff.byId.has(item.id)) return;
+      if (curProbe.ok && curProbe.size > 0 && !item.size) {
+        item.size = curProbe.size;
+        item.cacheExpired = false;
+        app.emit('sniff:capture', item);
+      }
+      const curAsset = media.vodAssetInfo(item.url);
+      const verdict = media.preferVodCandidate(
+        Object.assign({}, assetInfo, { size: candProbe.size, expired: candProbe.expired }),
+        Object.assign({}, curAsset || {}, { size: item.size || curProbe.size, expired: item.cacheExpired || curProbe.expired })
+      );
+      if (verdict === 'upgrade' && !candProbe.expired) {
+        applyVodUpgrade(item, r, assetInfo, mediaKey, candProbe.size, Date.now());
+      }
     }
 
     /** 一条记录从列表里丢掉时，顺手把地址映射里指到它的那份也删掉（封面按剧认，键不是地址算出来的） */
@@ -943,7 +1017,10 @@ module.exports = createApp({
       if (!item) return;
       sniff.byUrl.delete(item.url);
       const key = item.mediaKey || media.mediaKey(item.url);
-      if (key) sniff.byKey.delete(key);
+      if (key && sniff.byKey.get(key) === item.id) sniff.byKey.delete(key);
+      if (item.assetKey && sniff.byAssetKey.get(item.assetKey) === item.id) {
+        sniff.byAssetKey.delete(item.assetKey);
+      }
       sniff.byId.delete(item.id);
     }
 
@@ -978,19 +1055,49 @@ module.exports = createApp({
       // 每嗅探一集就多一条封面）。封面不按文件认、按「剧」认：同一部剧再抓到封面，
       // 只把列表里那条更新成最新的，一部剧最多一条封面。
       const mediaKey = cover ? media.coverKeyOf(cover.drama) : media.mediaKey(url);
+      const assetInfo = !cover && (hit.kind === 'video' || hit.kind === 'hls') ? media.vodAssetInfo(url) : null;
 
-      // 同一个文件反复请求（拖动进度条、分段重试、换了时效签名）只更新一条。
-      // 短剧 CDN 每次请求都会换一套 t/us/sign 签名，地址字符串不同，
-      // 但去掉签名后是同一个文件——不按这个合并的话，同一集会被下成两个名字。
-      let existingId = sniff.byUrl.get(url) || (mediaKey ? sniff.byKey.get(mediaKey) : '');
+      // 同一个文件反复请求（拖动进度条、分段重试、换了时效签名），或同一片源切换了不同清晰度（v.f* vs f0）只保留一条并优先高画质。
+      let existingId = sniff.byUrl.get(url)
+        || (mediaKey ? sniff.byKey.get(mediaKey) : '')
+        || (assetInfo ? sniff.byAssetKey.get(assetInfo.assetKey) : '');
       if (existingId) {
         const item = sniff.byId.get(existingId);
         if (item) {
+          const curAsset = !cover && (item.kind === 'video' || item.kind === 'hls') ? media.vodAssetInfo(item.url) : null;
+          const isDifferentVariant = !!(assetInfo && curAsset && assetInfo.assetKey === curAsset.assetKey && assetInfo.variant !== curAsset.variant);
+          if (isDifferentVariant) {
+            const candExpired = !!(r.expiresAtMs && Number(r.expiresAtMs) <= now);
+            const curExpired = !!item.cacheExpired || !!(item.expiresAtMs && Number(item.expiresAtMs) <= now);
+            const incomingSize = Number(r.contentLength) || 0;
+            const verdict = media.preferVodCandidate(
+              Object.assign({}, assetInfo, { size: incomingSize, expired: candExpired }),
+              Object.assign({}, curAsset, { size: item.size || 0, expired: curExpired })
+            );
+            // 无论保留还是升级，都把旧/新 URL 与 mediaKey 归到同一条，避免产生重复项或误进待定预载队列导致后续集错位
+            sniff.byUrl.set(url, item.id);
+            if (mediaKey) sniff.byKey.set(mediaKey, item.id);
+            pruneUrlMaps();
+            if (verdict === 'upgrade') {
+              applyVodUpgrade(item, r, assetInfo, mediaKey, incomingSize, now);
+            } else if (verdict === 'unknown') {
+              probeAndMaybeUpgrade(item, r, assetInfo, mediaKey).catch(() => {});
+            } else {
+              item.lastAt = now;
+              item.hits += 1;
+            }
+            if ((item.kind === 'video' || item.kind === 'hls') && !r.fromCacheScan) {
+              handleExistingVideo(item, now);
+            }
+            return;
+          }
+
           // 用最新一次请求的地址和请求头：旧签名可能已经过期，Cookie 也可能刷新过
           item.url = url;
           item.lastAt = now;
           item.hits += 1;
           item.size = Number(r.contentLength) || item.size || 0;
+          if (assetInfo && !item.qualityTag) item.qualityTag = assetInfo.qualityLabel;
           if (referer) item.referer = referer;
           item.headers = {
             referer: referer || item.headers.referer,
@@ -1016,6 +1123,7 @@ module.exports = createApp({
           }
           sniff.byUrl.set(url, item.id);
           if (mediaKey) sniff.byKey.set(mediaKey, item.id);
+          if (assetInfo) sniff.byAssetKey.set(assetInfo.assetKey, item.id);
           pruneUrlMaps();
           // 这个地址又被请求了：可能窗口刚切到它这一集（含预载误占上一集后的更正）
           let handledVideo = false;
@@ -1044,6 +1152,8 @@ module.exports = createApp({
       const item = {
         id: crypto.createHash('sha1').update(mediaKey || url).digest('hex').slice(0, 12),
         mediaKey,
+        assetKey: assetInfo ? assetInfo.assetKey : '',
+        qualityTag: assetInfo ? assetInfo.qualityLabel : '',
         kind: hit.kind,
         isCover: !!cover,
         label: hit.label,
@@ -1084,6 +1194,7 @@ module.exports = createApp({
       sniff.byId.set(item.id, item);
       sniff.byUrl.set(url, item.id);
       if (mediaKey) sniff.byKey.set(mediaKey, item.id);
+      if (item.assetKey) sniff.byAssetKey.set(item.assetKey, item.id);
       while (sniff.captures.length > MAX_CAPTURES) dropCapture(sniff.captures.pop());
       // 先对号再 emit / 自动下载：
       // 历史缓存扫描条目（fromCacheScan）是之前播过的，不该挂成「等播到这一集…」预载态，直接按播放时间给可读名
@@ -1751,6 +1862,7 @@ module.exports = createApp({
       sniff.byId.clear();
       sniff.byUrl.clear();
       sniff.byKey.clear();
+      sniff.byAssetKey.clear();
       episodes.clear();
       windowChanges = windowTitles.current() ? 1 : 0;
       lastWindowKey = '';
@@ -1965,6 +2077,7 @@ module.exports = createApp({
           url: it.url,
           host: it.host,
           tail: it.tail,
+          qualityTag: it.qualityTag || '',
           size: it.size,
           at: it.at,
           hits: it.hits,
